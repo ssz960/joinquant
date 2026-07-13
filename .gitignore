@@ -1,0 +1,31 @@
+# Local credentials and environment configuration
+.env
+.env.*
+!.env.example
+credentials.*
+*_credentials.*
+secrets.*
+*secret*
+*token*
+*cookie*
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Python and local tooling artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# Local runtime output and data stores
+*.log
+*.db
+*.sqlite
+*.sqlite3
+backtest_results/
+results/

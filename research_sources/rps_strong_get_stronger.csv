@@ -1,0 +1,4 @@
+"source_name","strategy_type","market_logic","core_factors","filters","rebalance_freq","holding_count","risk_control","data_needed","joinquant_feasibility","overfit_risk","priority","notes"
+"William O'Neil CAN SLIM/RPS相对强度思想","RPS强者恒强","强势股在增量资金和机构关注下可能延续趋势","120日涨幅分位;250日涨幅分位;阶段新高距离;成交额放大","非ST;上市满180日;成交额阈值;排除停牌和涨跌停无法成交","周度或月度","10-30","单票权重上限;行业分散;RPS回落降权","daily close;volume;amount;industry","高:get_price和行业数据可覆盖主要计算","中:窗口和阈值容易拟合","P1","公开线索:CAN SLIM相对强度;适合作为排序因子而非单独交易规则"
+"52周新高/价格动量延续","RPS强者恒强","接近阶段新高的股票体现市场共识和趋势确认","250日新高距离;60日收益;120日收益;最大回撤","剔除一字涨停;剔除极端低价;最低成交额;上市时长","周度","20-50","回撤阈值;新高后放量失败降权;行业数量上限","daily high;daily close;amount","高:价格和成交额数据易得","中高:不同市场阶段表现差异大","P1","先做横截面分组检验;避免把止盈止损参数调到过细"
+"波动调整动量/RPS稳健版","RPS强者恒强","同等涨幅下低波动强势更可能承载资金","60日收益/波动;120日收益/波动;下行波动;换手稳定性","非ST;低流动性过滤;财务异常过滤;高商誉或亏损过滤","双周或月度","15-40","波动突然放大降权;组合行业暴露限制","daily close;amount;turnover;basic fundamentals","中高:换手和基础财务可从聚宽获得","中:波动调整降低但不能消除拟合","P2","作为RPS模块的保守版本;适合和质量因子组合"
