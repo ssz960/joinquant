@@ -15,7 +15,11 @@
 
 ## CSV字段
 
-`source_name, strategy_type, market_logic, core_factors, filters, rebalance_freq, holding_count, risk_control, data_needed, joinquant_feasibility, overfit_risk, priority, notes`
+`source_name, strategy_type, market_logic, core_factors, filters, rebalance_freq, holding_count, risk_control, data_needed, joinquant_feasibility, overfit_risk, priority, notes, source_url, source_type, source_reliability`
+
+`source_url` records a public reference location, `source_type` describes the
+reference category, and `source_reliability` is a conservative research-use
+assessment rather than a return forecast.
 
 ## 后续接入建议
 
