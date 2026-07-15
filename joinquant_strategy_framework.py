@@ -23,8 +23,8 @@ import pandas as pd
 CONFIG = {
     "meta": {
         "name": "a_share_research_framework",
-        "version": "0.3.0",
-        "description": "Skeleton for RPS, ETF rotation, small-cap, quality, and event proxy research.",
+        "version": "0.4.0",
+        "description": "Daily-line single-strategy backtest framework for ETF, quality, and small-cap RPS.",
     },
     "benchmark": "000300.XSHG",
     # Keep exactly one of the three AGENTS.md strategy modes active per run.
@@ -69,17 +69,26 @@ CONFIG = {
         "lookbacks": [20, 60, 120],
         "weights": {20: 0.25, 60: 0.45, 120: 0.30},
         "min_avg_amount": 30_000_000,
+        "trend_fast_ma": 20,
+        "trend_slow_ma": 60,
+        "min_rps": 55.0,
+        "defensive_assets": ["518880.XSHG", "511010.XSHG"],
     },
     "etf_strategy": {
         "target_count": 2,
         "max_weight": 0.40,
+        "cash_reserve": 0.10,
     },
     "small_cap": {
         "enabled": True,
         "market_cap_field": "circulating_market_cap",
-        "size_weight": 0.55,
-        "momentum_weight": 0.35,
-        "liquidity_weight": 0.10,
+        "size_weight": 0.35,
+        "rps_weight": 0.45,
+        "liquidity_weight": 0.20,
+        "market_cap_percentile_min": 0.05,
+        "market_cap_percentile_max": 0.35,
+        "min_rps": 55.0,
+        "target_count": 5,
     },
     "quality": {
         "enabled": True,
@@ -88,6 +97,14 @@ CONFIG = {
         "cashflow_weight": 0.20,
         "leverage_weight": 0.15,
         "industry_neutral": False,
+        "rps_weight": 0.35,
+        "quality_weight": 0.45,
+        "event_proxy_weight": 0.20,
+        "min_roe": 0.0,
+        "min_revenue_growth": 0.0,
+        "min_operating_cashflow": 0.0,
+        "max_debt_to_asset": 0.70,
+        "target_count": 5,
     },
     "event_proxy": {
         "enabled": True,
@@ -98,10 +115,11 @@ CONFIG = {
     },
     "portfolio": {
         "target_count": 5,
-        # Six is an operator-friendly default, not a hard strategy limit.
-        # Increase target_count later when split rebalancing or automation is
-        # available and reviewed.
-        "manual_holding_limit": 6,
+        # Advisory only: 4-8 is preferred below CNY 100k; 10-12 is allowed
+        # when the reason, concentration, weights, and risk warning are logged.
+        "suggested_holding_min": 4,
+        "suggested_holding_max": 8,
+        "review_holding_max": 12,
         "max_weight": 0.20,
         "cash_reserve": 0.10,
         "score_floor": None,
@@ -171,7 +189,7 @@ def before_trading_start(context):
 
 
 def handle_data(context, data):
-    """Minute-level hook intentionally left quiet."""
+    """Minute hook intentionally unused: every signal is daily-line based."""
     return None
 
 
@@ -263,6 +281,10 @@ def run_small_cap_rps_mode(context, config: Mapping) -> Dict[str, float]:
         return {}
 
     price_panel, fundamentals = fetch_stock_inputs(candidates, context, config)
+    candidates = filter_small_cap_mode_candidates(candidates, fundamentals, price_panel, context, config)
+    if not candidates:
+        record_rebalance_failure(context, "no_small_cap_candidates_after_mode_filters")
+        return {}
     scores = combine_factor_scores(
         candidates,
         price_panel,
@@ -271,7 +293,9 @@ def run_small_cap_rps_mode(context, config: Mapping) -> Dict[str, float]:
         config,
         components=("rps", "small_cap"),
     )
-    return finalize_stock_selection(context, scores, fundamentals, config)
+    mode_portfolio = copy.deepcopy(config["portfolio"])
+    mode_portfolio["target_count"] = config["small_cap"].get("target_count", 5)
+    return finalize_stock_selection(context, scores, fundamentals, config, mode_portfolio)
 
 
 def run_quality_rps_mode(context, config: Mapping) -> Dict[str, float]:
@@ -283,6 +307,10 @@ def run_quality_rps_mode(context, config: Mapping) -> Dict[str, float]:
         return {}
 
     price_panel, fundamentals = fetch_stock_inputs(candidates, context, config)
+    candidates = filter_quality_mode_candidates(candidates, fundamentals, context, config)
+    if not candidates:
+        record_rebalance_failure(context, "no_quality_candidates_after_mode_filters")
+        return {}
     scores = combine_factor_scores(
         candidates,
         price_panel,
@@ -291,7 +319,9 @@ def run_quality_rps_mode(context, config: Mapping) -> Dict[str, float]:
         config,
         components=("rps", "quality", "event_proxy"),
     )
-    return finalize_stock_selection(context, scores, fundamentals, config)
+    mode_portfolio = copy.deepcopy(config["portfolio"])
+    mode_portfolio["target_count"] = config["quality"].get("target_count", 5)
+    return finalize_stock_selection(context, scores, fundamentals, config, mode_portfolio)
 
 
 def run_etf_rps_mode(context, config: Mapping) -> Dict[str, float]:
@@ -304,6 +334,20 @@ def run_etf_rps_mode(context, config: Mapping) -> Dict[str, float]:
 
     etf_table = calculate_etf_strength(etf_codes, context, config["etf_strength"])
     scores = etf_table.copy()
+    defensive = set(config["etf_strength"].get("defensive_assets", []))
+    risk_scores = scores.loc[[code for code in scores.index if code not in defensive]].copy()
+    qualified = risk_scores[
+        risk_scores["trend_ok"].fillna(False)
+        & (risk_scores["etf_strength"] >= config["etf_strength"].get("min_rps", 55.0))
+    ]
+    if qualified.empty:
+        record_exclusion_reason(context, "risk_etf_weak_or_below_trend", len(risk_scores))
+        scores = scores.loc[[code for code in scores.index if code in defensive]].copy()
+        scores["selection_regime"] = "defensive"
+    else:
+        record_exclusion_reason(context, "risk_etf_failed_trend_or_rps", len(risk_scores) - len(qualified))
+        scores = qualified
+        scores["selection_regime"] = "risk_on"
     scores["combined_score"] = normalize_score(scores.get("etf_strength", pd.Series(dtype=float)))
     scores = scores.sort_values("combined_score", ascending=False)
     record_candidate_stage(context, "etf_strength_valid", int(scores["combined_score"].notna().sum()))
@@ -311,6 +355,7 @@ def run_etf_rps_mode(context, config: Mapping) -> Dict[str, float]:
     etf_portfolio_config = copy.deepcopy(config["portfolio"])
     etf_portfolio_config["target_count"] = config["etf_strategy"].get("target_count", 3)
     etf_portfolio_config["max_weight"] = config["etf_strategy"].get("max_weight", 0.35)
+    etf_portfolio_config["cash_reserve"] = config["etf_strategy"].get("cash_reserve", 0.10)
     target_weights = build_portfolio(
         scores,
         pd.DataFrame(index=scores.index),
@@ -324,6 +369,7 @@ def run_etf_rps_mode(context, config: Mapping) -> Dict[str, float]:
     context.factor_cache["latest_scores"] = scores
     log_factor_table(scores, config)
     log_portfolio_snapshot(context, target_weights, config)
+    log_selection_reasons(context, scores, target_weights)
     if not target_weights:
         record_rebalance_failure(context, "no_etf_target_after_strength_filter")
     return target_weights
@@ -359,15 +405,19 @@ def get_stock_pool(context, config: Optional[Mapping] = None, return_diagnostics
 
     securities = filter_listed_days(securities, date, pool_config["min_listed_days"])
     diagnostics["listed_days"] = len(securities)
+    record_exclusion_reason(context, "new_listing", diagnostics["raw_universe"] - diagnostics["listed_days"])
     securities = filter_current_status(securities, pool_config)
     diagnostics["trade_status"] = len(securities)
+    record_exclusion_reason(context, "st_paused_or_limit_locked", diagnostics["listed_days"] - diagnostics["trade_status"])
     securities = filter_price_and_liquidity(securities, context, pool_config)
     diagnostics["price_liquidity"] = len(securities)
+    record_exclusion_reason(context, "low_price_or_liquidity", diagnostics["trade_status"] - diagnostics["price_liquidity"])
 
     if config["new_nine_rules_filter"]["enabled"]:
         fundamentals = fetch_fundamental_snapshot(securities, context, config)
         securities = apply_new_nine_rules_filters(securities, fundamentals, config["new_nine_rules_filter"])
     diagnostics["new_nine_rules"] = len(securities)
+    record_exclusion_reason(context, "base_financial_risk", diagnostics["price_liquidity"] - diagnostics["new_nine_rules"])
 
     result = list(securities)
     if return_diagnostics:
@@ -489,7 +539,7 @@ def fetch_price_panel(securities: Sequence[str], context=None, count: int = 260,
         return get_price(
             securities,
             count=count,
-            end_date=get_context_date(context),
+            end_date=get_signal_date(context),
             frequency="daily",
             fields=fields,
             skip_paused=False,
@@ -569,6 +619,58 @@ def apply_new_nine_rules_filters(
     return list(mask[mask].index)
 
 
+def filter_quality_mode_candidates(
+    securities: Sequence[str], fundamentals: pd.DataFrame, context, config: Mapping
+) -> List[str]:
+    """Require observable quality, growth, cash flow, and moderate leverage."""
+    if fundamentals is None or fundamentals.empty:
+        record_rebalance_failure(context, "quality_filter_missing_fundamentals")
+        return []
+    qcfg = config["quality"]
+    df = fundamentals.reindex(securities)
+    mask = pd.Series(True, index=df.index)
+    rules = []
+    rules.append(("roe_below_min", df.get("roe", pd.Series(index=df.index, data=np.nan)) >= qcfg.get("min_roe", 0.0)))
+    rules.append(("revenue_growth_below_min", df.get("inc_revenue_year_on_year", pd.Series(index=df.index, data=np.nan)) >= qcfg.get("min_revenue_growth", 0.0)))
+    rules.append(("operating_cashflow_nonpositive", df.get("net_operate_cash_flow", pd.Series(index=df.index, data=np.nan)) > qcfg.get("min_operating_cashflow", 0.0)))
+    if {"total_liability", "total_assets"}.issubset(df.columns):
+        debt_ratio = safe_divide(df["total_liability"], df["total_assets"])
+    else:
+        debt_ratio = pd.Series(index=df.index, data=np.nan)
+    rules.append(("debt_ratio_too_high", debt_ratio <= qcfg.get("max_debt_to_asset", 0.70)))
+    for reason, rule_mask in rules:
+        failed = mask & ~rule_mask.fillna(False)
+        record_exclusion_reason(context, reason, int(failed.sum()))
+        mask &= rule_mask.fillna(False)
+    record_candidate_stage(context, "quality_mode_filtered", int(mask.sum()))
+    return list(mask[mask].index)
+
+
+def filter_small_cap_mode_candidates(
+    securities: Sequence[str], fundamentals: pd.DataFrame, price_panel, context, config: Mapping
+) -> List[str]:
+    """Keep liquid lower-cap names while excluding the extreme micro-cap tail."""
+    if fundamentals is None or fundamentals.empty:
+        record_rebalance_failure(context, "small_cap_filter_missing_fundamentals")
+        return []
+    scfg = config["small_cap"]
+    df = fundamentals.reindex(securities)
+    cap_field = scfg.get("market_cap_field", "circulating_market_cap")
+    cap = df.get(cap_field, df.get("market_cap", pd.Series(index=df.index, data=np.nan)))
+    cap_pct = cap.rank(pct=True)
+    cap_ok = cap_pct.between(
+        scfg.get("market_cap_percentile_min", 0.05),
+        scfg.get("market_cap_percentile_max", 0.35),
+    )
+    record_exclusion_reason(context, "outside_small_cap_percentile_or_extreme_microcap", int((~cap_ok.fillna(False)).sum()))
+    rps = calculate_rps(price_panel, config["rps"]).reindex(df.index)
+    rps_ok = rps >= scfg.get("min_rps", 55.0)
+    record_exclusion_reason(context, "small_cap_rps_below_min", int((cap_ok.fillna(False) & ~rps_ok.fillna(False)).sum()))
+    mask = cap_ok.fillna(False) & rps_ok.fillna(False)
+    record_candidate_stage(context, "small_cap_mode_filtered", int(mask.sum()))
+    return list(mask[mask].index)
+
+
 def fetch_stock_inputs(candidates: Sequence[str], context, config: Mapping):
     """Fetch stock prices and fundamentals once for a selected stock mode."""
     price_panel = fetch_price_panel(
@@ -603,6 +705,7 @@ def finalize_stock_selection(
     scores: pd.DataFrame,
     fundamentals: pd.DataFrame,
     config: Mapping,
+    portfolio_config: Optional[Mapping] = None,
 ) -> Dict[str, float]:
     """Store, log, and convert stock scores into a target portfolio."""
     if scores is None or scores.empty or scores.get("combined_score", pd.Series(dtype=float)).dropna().empty:
@@ -610,12 +713,13 @@ def finalize_stock_selection(
         log_factor_table(scores, config)
         return {}
 
-    target_weights = build_portfolio(scores, fundamentals, context, config["portfolio"])
+    target_weights = build_portfolio(scores, fundamentals, context, portfolio_config or config["portfolio"])
     if not hasattr(context, "factor_cache"):
         context.factor_cache = {}
     context.factor_cache["latest_scores"] = scores
     log_factor_table(scores, config)
     log_portfolio_snapshot(context, target_weights, config)
+    log_selection_reasons(context, scores, target_weights)
     return target_weights
 
 
@@ -625,6 +729,7 @@ def start_rebalance_report(context, mode: str):
         "mode": mode,
         "candidate_stages": {},
         "failure_reasons": [],
+        "exclusion_reasons": {},
     }
 
 
@@ -648,6 +753,18 @@ def record_rebalance_failure(context, reason: str):
         failures.append(reason)
 
 
+def record_exclusion_reason(context, reason: str, count: int):
+    """Aggregate explainable filter removals for the dry-run report."""
+    if count <= 0:
+        return
+    report = getattr(context, "rebalance_report", None)
+    if report is None:
+        start_rebalance_report(context, "unknown")
+        report = context.rebalance_report
+    reasons = report["exclusion_reasons"]
+    reasons[reason] = reasons.get(reason, 0) + int(count)
+
+
 def log_pool_diagnostics(context, diagnostics: Mapping):
     """Log base-pool and filter counts for a stock-mode rebalance."""
     for stage, count in diagnostics.items():
@@ -668,13 +785,18 @@ def log_dry_run_summary(context, target_weights: Mapping[str, float], config: Ma
     report = getattr(context, "rebalance_report", {})
     stages = report.get("candidate_stages", {})
     initial = stages.get("raw_universe", stages.get("etf_universe", 0))
-    final = stages.get("new_nine_rules", stages.get("etf_strength_valid", initial))
+    final = stages.get(
+        "quality_mode_filtered",
+        stages.get("small_cap_mode_filtered", stages.get("etf_strength_valid", stages.get("new_nine_rules", initial))),
+    )
     filtered = max(0, int(initial) - int(final))
     failures = report.get("failure_reasons", [])
+    exclusions = report.get("exclusion_reasons", {})
 
     log_output("Dry-run candidate pool count: %s" % initial)
     log_output("Dry-run filter count: %s" % filtered)
     log_output("Dry-run target holdings: %s" % dict(target_weights or {}))
+    log_output("Exclusion reasons: %s" % (exclusions or {"none": 0}))
     log_output("Dry-run failure reasons: %s" % (failures or ["none"]))
 
 
@@ -694,22 +816,30 @@ def combine_factor_scores(
     if "rps" in components and config["rps"]["enabled"]:
         rps_scores = calculate_rps(price_panel, config["rps"])
         score_table["rps_score"] = rps_scores.reindex(score_table.index)
-        component_weights["rps_score"] = 0.40
+        if "small_cap" in components:
+            component_weights["rps_score"] = config["small_cap"].get("rps_weight", 0.45)
+        elif "quality" in components:
+            component_weights["rps_score"] = config["quality"].get("rps_weight", 0.35)
+        else:
+            component_weights["rps_score"] = 1.0
 
     if "small_cap" in components and config["small_cap"]["enabled"]:
         small_cap_scores = calculate_small_cap_scores(fundamentals, price_panel, config["small_cap"])
         score_table["small_cap_score"] = small_cap_scores.reindex(score_table.index)
-        component_weights["small_cap_score"] = 0.35
+        component_weights["small_cap_score"] = (
+            config["small_cap"].get("size_weight", 0.35)
+            + config["small_cap"].get("liquidity_weight", 0.20)
+        )
 
     if "quality" in components and config["quality"]["enabled"]:
         quality_scores = calculate_quality_scores(fundamentals, config["quality"])
         score_table["quality_score"] = quality_scores.reindex(score_table.index)
-        component_weights["quality_score"] = 0.35
+        component_weights["quality_score"] = config["quality"].get("quality_weight", 0.45)
 
     if "event_proxy" in components and config["event_proxy"]["enabled"]:
         event_scores = calculate_event_proxy_scores(candidates, price_panel, fundamentals, context, config["event_proxy"])
         score_table["event_proxy_score"] = event_scores.reindex(score_table.index)
-        component_weights["event_proxy_score"] = 0.25
+        component_weights["event_proxy_score"] = config["quality"].get("event_proxy_weight", 0.20)
 
     score_table = score_table.apply(lambda col: normalize_score(col), axis=0)
     score_table["combined_score"] = weighted_sum(score_table, component_weights)
@@ -770,6 +900,17 @@ def calculate_etf_strength(etf_codes: Sequence[str], context, etf_config: Mappin
         strength = strength / total_weight * 100.0
 
     result = pd.DataFrame({"etf_strength": strength})
+    fast = int(etf_config.get("trend_fast_ma", 20))
+    slow = int(etf_config.get("trend_slow_ma", 60))
+    if len(close) >= slow:
+        fast_ma = close.tail(fast).mean()
+        slow_ma = close.tail(slow).mean()
+        result["close"] = close.iloc[-1]
+        result["fast_ma"] = fast_ma
+        result["slow_ma"] = slow_ma
+        result["trend_ok"] = (result["close"] > fast_ma) & (fast_ma > slow_ma)
+    else:
+        result["trend_ok"] = False
     if not money.empty:
         result["avg_amount"] = money.mean()
         min_amount = etf_config.get("min_avg_amount")
@@ -779,7 +920,7 @@ def calculate_etf_strength(etf_codes: Sequence[str], context, etf_config: Mappin
 
 
 def calculate_small_cap_scores(fundamentals: pd.DataFrame, price_panel, small_cap_config: Mapping) -> pd.Series:
-    """Score smaller, liquid, positive-momentum names higher."""
+    """Score non-extreme smaller and more liquid names; RPS is added separately."""
     if fundamentals is None or fundamentals.empty:
         return pd.Series(dtype=float)
 
@@ -790,13 +931,6 @@ def calculate_small_cap_scores(fundamentals: pd.DataFrame, price_panel, small_ca
 
     size_score = (-market_cap).rank(pct=True)
 
-    close = extract_field_panel(price_panel, "close")
-    if len(close) > 60:
-        momentum = close.iloc[-1] / close.iloc[-61] - 1
-        momentum_score = momentum.rank(pct=True).reindex(fundamentals.index)
-    else:
-        momentum_score = pd.Series(index=fundamentals.index, data=np.nan)
-
     money = extract_field_panel(price_panel, "money")
     if not money.empty:
         liquidity_score = money.mean().rank(pct=True).reindex(fundamentals.index)
@@ -805,10 +939,10 @@ def calculate_small_cap_scores(fundamentals: pd.DataFrame, price_panel, small_ca
 
     score = (
         size_score * small_cap_config.get("size_weight", 0.55)
-        + momentum_score.fillna(0.5) * small_cap_config.get("momentum_weight", 0.35)
-        + liquidity_score.fillna(0.5) * small_cap_config.get("liquidity_weight", 0.10)
+        + liquidity_score.fillna(0.5) * small_cap_config.get("liquidity_weight", 0.20)
     )
-    return score * 100.0
+    denominator = small_cap_config.get("size_weight", 0.35) + small_cap_config.get("liquidity_weight", 0.20)
+    return score / denominator * 100.0 if denominator > 0 else score * 100.0
 
 
 def calculate_quality_scores(fundamentals: pd.DataFrame, quality_config: Mapping) -> pd.Series:
@@ -901,14 +1035,19 @@ def build_portfolio(
     target_count = int(portfolio_config.get("target_count", 5))
     if target_count <= 0:
         return {}
-    manual_holding_limit = portfolio_config.get("manual_holding_limit")
-    if manual_holding_limit is not None and target_count > int(manual_holding_limit):
+    suggested_min = int(portfolio_config.get("suggested_holding_min", 4))
+    suggested_max = int(portfolio_config.get("suggested_holding_max", 8))
+    review_max = int(portfolio_config.get("review_holding_max", 12))
+    if target_count < suggested_min or target_count > suggested_max:
         log_output(
-            "Manual holding advisory: target_count=%s exceeds the suggested %s-holding limit; "
-            "use split rebalancing or reviewed automated execution."
-            % (target_count, int(manual_holding_limit)),
+            "Holding soft-constraint advisory: target_count=%s preferred_range=%s-%s "
+            "review_range_max=%s; reason=single_strategy_rule, log industry concentration, "
+            "single-name weights, and concentration risk."
+            % (target_count, suggested_min, suggested_max, review_max),
             level="warn",
         )
+    if target_count > review_max:
+        log_output("Risk warning: target_count exceeds reviewed 10-12 holding range.", level="warn")
     selected = eligible.head(target_count)
     if selected.empty:
         return {}
@@ -1156,6 +1295,33 @@ def log_portfolio_snapshot(context, target_weights: Mapping[str, float], config:
     total_weight = sum(target_weights.values())
     log_output("Target count=%s total_weight=%.2f" % (len(target_weights), total_weight))
     log_output("Target holdings: %s" % dict(target_weights))
+    labels = get_industry_labels_safe(list(target_weights), config["portfolio"].get("industry_classification", "sw_l1"))
+    if labels:
+        exposure = {}
+        for security, weight in target_weights.items():
+            industry = labels.get(security, "UNCLASSIFIED")
+            exposure[industry] = exposure.get(industry, 0.0) + weight
+        log_output("Industry concentration: %s" % {key: round(value, 4) for key, value in exposure.items()})
+    else:
+        log_output("Industry concentration: unavailable (ETF or missing industry data)", level="warn")
+    log_output("Single-name weights: %s" % {key: round(value, 4) for key, value in target_weights.items()})
+
+
+def log_selection_reasons(context, score_table: pd.DataFrame, target_weights: Mapping[str, float]):
+    """Explain why each selected name reached the target portfolio."""
+    reasons = {}
+    mode = getattr(context, "rebalance_report", {}).get("mode", "unknown")
+    for security in target_weights:
+        row = score_table.loc[security]
+        if mode == "etf_rps":
+            reasons[security] = "RPS20/60/120 rank, daily MA trend, liquidity; regime=%s" % row.get(
+                "selection_regime", "unknown"
+            )
+        elif mode == "quality_rps":
+            reasons[security] = "RPS + profitability/growth + operating cash flow + low leverage + daily event proxy"
+        else:
+            reasons[security] = "small-cap percentile + RPS + liquidity, after financial-risk and micro-cap filters"
+    log_output("Buy reasons: %s" % (reasons or {"none": "no target"}))
 
 
 def log_output(message: str, level: str = "info"):
@@ -1173,6 +1339,15 @@ def get_context_date(context):
     if current_dt is None:
         return None
     return pd.Timestamp(current_dt).date()
+
+
+def get_signal_date(context):
+    """Use the last completed trading day for every daily price signal."""
+    previous_date = getattr(context, "previous_date", None) if context is not None else None
+    if previous_date is not None:
+        return pd.Timestamp(previous_date).date()
+    current_date = get_context_date(context)
+    return current_date - pd.Timedelta(days=1) if current_date is not None else None
 
 
 def _jq_call(name: str, *args, **kwargs):
